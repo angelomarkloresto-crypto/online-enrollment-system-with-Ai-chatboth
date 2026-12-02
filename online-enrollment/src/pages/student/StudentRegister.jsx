@@ -9,6 +9,11 @@ import {
 } from "../../utils/learnerDisclosures";
 import { buildEnrollmentDocumentPayload } from "../../utils/enrollmentDocumentPayload";
 import { createSerializedUploadQueue } from "../../utils/serializedUploadQueue";
+import {
+  getStudentGradeOptions,
+  periodMatchesGrade,
+  resolveEnrollmentPeriod,
+} from "../../utils/enrollmentEligibilityOptions";
 import LearnerDisclosureFields from "../../components/LearnerDisclosureFields";
 import Hirumi from "../AI assistant/Hirumi";
 
@@ -70,51 +75,6 @@ const SCHOOL_LEVELS = [
 ];
 
 const SHS_GRADES = ["11","12"];
-
-const JHS_GRADE_OPTIONS_BY_TYPE = {
-  "New": ["7"],
-  "Old": ["8","9","10"],
-  "Returning": ["7","8","9","10"],
-};
-
-const SHS_OPTIONS_BY_TYPE = {
-  "New": [{ grade: "11", semester: "1st sem" }],
-  "Old": [
-    { grade: "11", semester: "2nd sem" },
-    { grade: "12", semester: "1st sem" },
-    { grade: "12", semester: "2nd sem" },
-  ],
-  "Returning": [
-    { grade: "11", semester: "1st sem" },
-    { grade: "11", semester: "2nd sem" },
-    { grade: "12", semester: "1st sem" },
-    { grade: "12", semester: "2nd sem" },
-  ],
-};
-
-const DEFAULT_SHS_OPTION_BY_TYPE = {
-  "New": { grade: "11", semester: "1st sem" },
-  "Old": { grade: "12", semester: "1st sem" },
-  "Returning": { grade: "11", semester: "1st sem" },
-};
-
-function getGradeOptionsForSelection(studentType, schoolLevel) {
-  if (!studentType) return [];
-  if (schoolLevel === "SHS") return SHS_OPTIONS_BY_TYPE[studentType] ?? [];
-  return (JHS_GRADE_OPTIONS_BY_TYPE[studentType] ?? []).map((grade) => ({ grade }));
-}
-
-function periodMatchesGrade(period, gradeLevel, semester) {
-  const grade = Number(gradeLevel);
-  if (period.coverage === "all_grade_levels") {
-    return grade >= 7 && grade <= 10
-      ? !semester
-      : (grade === 11 || grade === 12) && semester === "1st sem";
-  }
-  return period.coverage === "shs_second_semester"
-    && (grade === 11 || grade === 12)
-    && semester === "2nd sem";
-}
 
 function formatSchoolYear(schoolYear) {
   return String(schoolYear || "Unavailable").replace(/^(\d{4})-(\d{4})$/, "$1–$2");
@@ -300,10 +260,16 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
   const isSHS = SHS_GRADES.includes(regForm.grade_level);
   const requiresGrade7Docs = requiresGrade7Documents(regForm.student_type, regForm.grade_level);
   const needsRequirements = requiresSupportingDocuments(regForm.student_type, regForm.grade_level);
-  const matchingPeriods = activePeriods.filter((period) =>
-    periodMatchesGrade(period, regForm.grade_level, regForm.semester),
+  const resolvedEnrollmentPeriod = resolveEnrollmentPeriod(
+    activePeriods,
+    regForm.grade_level,
+    regForm.semester,
   );
-  const selectedEnrollmentPeriod = matchingPeriods.length === 1 ? matchingPeriods[0] : null;
+  const matchingPeriods = resolvedEnrollmentPeriod.matchCount > 0
+    ? (resolvedEnrollmentPeriod.period ? [resolvedEnrollmentPeriod.period] : activePeriods.filter((period) =>
+      periodMatchesGrade(period, regForm.grade_level, regForm.semester)))
+    : [];
+  const selectedEnrollmentPeriod = resolvedEnrollmentPeriod.period;
 
   useEffect(() => {
     let active = true;
@@ -445,8 +411,14 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
 
     if (!nextGrade) {
       if (level === "SHS") {
-        const defaultOption = DEFAULT_SHS_OPTION_BY_TYPE[type];
-        nextGrade = defaultOption?.grade ?? "";
+        const options = getStudentGradeOptions(type, "SHS", activePeriods);
+        const preferred = type === "Old"
+          ? { grade: "12", semester: "1st sem" }
+          : { grade: "11", semester: "1st sem" };
+        const defaultOption = options.find((option) =>
+          option.grade === preferred.grade && option.semester === preferred.semester,
+        ) ?? options[0];
+        nextGrade = defaultOption?.grade ?? "11";
         nextSemester = defaultOption?.semester ?? "";
       } else if (type === "New" || type === "Returning") {
         nextGrade = "7";
@@ -848,29 +820,54 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
     }
   }
 
-  async function checkEnrollmentStatus() {
+  async function checkEnrollmentStatus(enrollmentPeriodId) {
     try {
       const studentId = localStorage.getItem("student_id");
       if (!studentId) return null;
-      const res = await fetch(`${API_BASE}/check_enrollment_status.php?student_id=${studentId}`, { credentials: "include" });
+      const periodId = Number(enrollmentPeriodId);
+      if (!Number.isSafeInteger(periodId) || periodId < 1) {
+        throw new Error("The selected enrollment period is invalid.");
+      }
+      const periodQuery = `&enrollment_period_id=${encodeURIComponent(periodId)}`;
+      const res = await fetch(`${API_BASE}/check_enrollment_status.php?student_id=${studentId}${periodQuery}`, { credentials: "include" });
       const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message ?? "Could not verify the enrollment status.");
+      }
       if (data.success && data.has_enrollment) {
         return data.enrollment_status;
       }
       return null;
     } catch (err) {
       console.error("Could not check current enrollment status.", err);
-      return null;
+      throw err instanceof Error ? err : new Error("Could not verify the enrollment status.");
     }
   }
 
   async function handleGoToReview() {
     setAssigning(true);
     setAssignError(null);
-    const currentStatus = await checkEnrollmentStatus();
+    if (!selectedEnrollmentPeriod) {
+      setAssigning(false);
+      setAssignError("No single active enrollment period matches this grade and semester. Please contact the school.");
+      return;
+    }
+    let currentStatus;
+    try {
+      currentStatus = await checkEnrollmentStatus(selectedEnrollmentPeriod.enrollment_period_id);
+    } catch (error) {
+      setAssigning(false);
+      setAssignError(error.message || "Could not verify the current enrollment status.");
+      return;
+    }
+    if (currentStatus === "Pending") {
+      setAssigning(false);
+      setAssignError("You already have a pending application for this enrollment period.");
+      return;
+    }
     if (currentStatus === "Approved") {
       setAssigning(false);
-      setAssignError("You are already enrolled. Contact your administrator if you need to modify your enrollment.");
+      setAssignError("You already have an approved application for this enrollment period.");
       return;
     }
     // Jump to review step — Review is always the last step in the wizard.
@@ -1003,8 +1000,12 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
         return;
       }
 
+      if (!selectedEnrollmentPeriod) {
+        throw new Error("No single active enrollment period matches this grade and semester. Please contact the school.");
+      }
+      const selectedPeriodId = Number(selectedEnrollmentPeriod.enrollment_period_id);
       const statusRes = await fetch(
-        `${API_BASE}/check_enrollment_status.php?student_id=${encodeURIComponent(studentId)}`,
+        `${API_BASE}/check_enrollment_status.php?student_id=${encodeURIComponent(studentId)}&enrollment_period_id=${encodeURIComponent(selectedPeriodId)}`,
         { credentials: "include" },
       );
       const statusData = await statusRes.json();
@@ -1016,14 +1017,15 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
         statusData.has_enrollment &&
         ["Pending", "Approved"].includes(statusData.enrollment_status)
       ) {
-        setServerMsg({ type: "success", text: "Enrollment found. Signing you in…" });
-        onLoginSuccess?.(authenticatedStudent);
+        setServerMsg({
+          type: "error",
+          text: statusData.enrollment_status === "Pending"
+            ? "You already have a pending application for this enrollment period."
+            : "You already have an approved application for this enrollment period.",
+        });
         return;
       }
 
-      if (!selectedEnrollmentPeriod) {
-        throw new Error("No single active enrollment period matches this grade and semester. Please contact the school.");
-      }
       const requestedSemester = isSHS ? regForm.semester : null;
 
       if (!assignedSection) {
@@ -1233,6 +1235,8 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
               <StudentTypeChoice
                 selected={regForm.student_type}
                 currentLevel={SHS_GRADES.includes(regForm.grade_level) ? "SHS" : "JHS"}
+                activePeriods={activePeriods}
+                periodsLoading={periodsLoading}
                 onSelect={handleStudentTypeSelect}
                 error={enrollErrors.student_type}
                 gradeError={enrollErrors.grade_level}
@@ -1372,9 +1376,9 @@ export default function StudentRegister({ onLoginSuccess, onGoLogin }) {
   );
 }
 
-function StudentTypeChoice({ selected, currentLevel, onSelect, error, gradeValue, semesterValue, strandValue, strands, strandsLoading, strandsError, setEnrollInfo, setErrors, gradeError, strandError }) {
+function StudentTypeChoice({ selected, currentLevel, activePeriods, periodsLoading, onSelect, error, gradeValue, semesterValue, strandValue, strands, strandsLoading, strandsError, setEnrollInfo, setErrors, gradeError, strandError }) {
   const schoolLevel = currentLevel ?? "JHS";
-  const gradeOptions = getGradeOptionsForSelection(selected, schoolLevel);
+  const gradeOptions = getStudentGradeOptions(selected, schoolLevel, activePeriods);
   const isSHS = schoolLevel === "SHS";
 
   return (
@@ -1439,25 +1443,33 @@ function StudentTypeChoice({ selected, currentLevel, onSelect, error, gradeValue
       {selected && (
         <div>
           <label className="block text-sm font-medium text-[#0B2B26] mb-2">Grade Level *</label>
-          <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-            {gradeOptions.map((option) => (
-              <button
-                key={`${option.grade}-${option.semester ?? ""}`}
-                type="button"
-                onClick={() => {
-                  onSelect(selected, schoolLevel, option.grade, option.semester);
-                  setErrors((p) => ({ ...p, grade_level: undefined }));
-                }}
-                className={`rounded-lg border-2 py-2.5 text-sm font-semibold shadow-[2px_3px_0_rgba(45,55,40,0.3)] transition ${
-                  gradeValue === option.grade && (semesterValue ?? "") === (option.semester ?? "")
-                    ? "border-white bg-[#155000] text-white ring-2 ring-[#a8c437]"
-                    : "border-[#155000] bg-[#155000] text-white hover:-translate-y-0.5"
-                }`}
-              >
-                {option.semester ? `${option.grade} ${option.semester}` : `G${option.grade}`}
-              </button>
-            ))}
-          </div>
+          {gradeOptions.length === 0 ? (
+            <p className="text-sm text-[#B3492B]">
+              {periodsLoading
+                ? "Loading available grade and semester options…"
+                : "No active enrollment period is available for this grade level."}
+            </p>
+          ) : (
+            <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+              {gradeOptions.map((option) => (
+                <button
+                  key={`${option.grade}-${option.semester ?? ""}`}
+                  type="button"
+                  onClick={() => {
+                    onSelect(selected, schoolLevel, option.grade, option.semester);
+                    setErrors((p) => ({ ...p, grade_level: undefined, period: undefined }));
+                  }}
+                  className={`rounded-lg border-2 py-2.5 text-sm font-semibold shadow-[2px_3px_0_rgba(45,55,40,0.3)] transition ${
+                    gradeValue === option.grade && (semesterValue ?? "") === (option.semester ?? "")
+                      ? "border-white bg-[#155000] text-white ring-2 ring-[#a8c437]"
+                      : "border-[#155000] bg-[#155000] text-white hover:-translate-y-0.5"
+                  }`}
+                >
+                  {option.semester ? `${option.grade} ${option.semester}` : `G${option.grade}`}
+                </button>
+              ))}
+            </div>
+          )}
           {gradeError && <Err msg={gradeError} />}
         </div>
       )}
@@ -1578,12 +1590,12 @@ function StepGuardian({ form, errors, onChange }) {
 }
 
 // Enrollment Step Components
-function EnrollmentStepInfo({ enrollInfo, setEnrollInfo, strands, errors, setErrors }) {
+function EnrollmentStepInfo({ enrollInfo, setEnrollInfo, strands, errors, setErrors, activePeriods = [] }) {
   const isSHS = SHS_GRADES.includes(enrollInfo.grade_level);
   const schoolLevel = isSHS ? "SHS" : "JHS";
   const isNewJrHigh = enrollInfo.student_type === "New" && enrollInfo.grade_level === "7";
   const needsRequirements = requiresSupportingDocuments(enrollInfo.student_type, enrollInfo.grade_level);
-  const gradeOptions = getGradeOptionsForSelection(enrollInfo.student_type, schoolLevel);
+  const gradeOptions = getStudentGradeOptions(enrollInfo.student_type, schoolLevel, activePeriods);
 
   return (
     <div className="space-y-4">
