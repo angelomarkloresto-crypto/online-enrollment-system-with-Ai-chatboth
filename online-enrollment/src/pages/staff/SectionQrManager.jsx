@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { apiUrl } from "../../config";
+import { useSectionQrImage } from "../../utils/sectionQrImage";
 
 const ADMIN_BASE = apiUrl("/backend-online-enrollment/staff");
 
@@ -26,6 +27,10 @@ export default function SectionQrManager() {
   const [uploadMessage, setUploadMessage] = useState(null);
 
   const fileInputRef = useRef(null);
+  const qrImageUrl = qrData?.section_id
+    ? `${ADMIN_BASE}/get_section_qr.php?section_id=${encodeURIComponent(qrData.section_id)}&image=1`
+    : "";
+  const qrImage = useSectionQrImage(qrImageUrl, qrData?.updated_at ?? "");
 
   useEffect(() => {
     loadSections();
@@ -233,11 +238,18 @@ export default function SectionQrManager() {
               <div className="h-40 w-40 rounded-xl bg-[#EFF4ED] animate-pulse" />
             ) : qrData ? (
               <div className="flex items-center gap-4">
-                <img
-                  src={apiUrl(`/backend-online-enrollment/uploads/${qrData.qr_code}`)}
-                  alt="Current adviser QR code"
-                  className="h-32 w-32 object-contain rounded-xl border border-[#D9E8D5] bg-[#FAFAF5]"
-                />
+                {qrImage.loading ? (
+                  <div className="h-32 w-32 rounded-xl bg-[#EFF4ED] animate-pulse" aria-label="Loading QR code image" />
+                ) : qrImage.error ? (
+                  <p role="alert" className="text-sm text-[#B3401E]">{qrImage.error}</p>
+                ) : (
+                  <img
+                    src={qrImage.src}
+                    alt="Current adviser QR code"
+                    onError={qrImage.handleImageError}
+                    className="h-32 w-32 object-contain rounded-xl border border-[#D9E8D5] bg-[#FAFAF5]"
+                  />
+                )}
                 <div className="text-sm">
                   <p className="text-[#1B5E2C] font-medium">
                     {qrData.adviser_name ?? "No adviser name set"}

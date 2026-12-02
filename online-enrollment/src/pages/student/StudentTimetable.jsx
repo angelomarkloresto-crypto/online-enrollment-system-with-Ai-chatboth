@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { apiUrl } from "../../config";
+import { useSectionQrImage } from "../../utils/sectionQrImage";
 
 
 
@@ -36,6 +37,10 @@ export default function StudentTimetable() {
   const [qrData, setQrData]             = useState(null);
   const [qrLoading, setQrLoading]       = useState(true);
   const [qrError, setQrError]           = useState(null);
+  const qrImageUrl = qrData?.section_id
+    ? `${STUDENT_BASE}/get_section_qr.php?image=1`
+    : "";
+  const qrImage = useSectionQrImage(qrImageUrl, qrData?.updated_at ?? "");
 
   useEffect(() => {
     if (!studentId) return;
@@ -81,7 +86,7 @@ export default function StudentTimetable() {
     setQrLoading(true); setQrError(null);
     try {
       const res  = await fetch(
-        `${STUDENT_BASE}/get_section_qr.php?student_id=${studentId}`,
+        `${STUDENT_BASE}/get_section_qr.php`,
         { credentials: "include" }
       );
       const data = await res.json();
@@ -307,11 +312,20 @@ export default function StudentTimetable() {
           ) : qrData ? (
             <div className="text-center">
               <div className="bg-white rounded-2xl border border-[#235347]/15 p-5 inline-block">
-                <img
-                  src={apiUrl(`/backend-online-enrollment/uploads/${qrData.qr_code}`)}
-                  alt="Adviser QR Code"
-                  className="h-52 w-52 object-contain mx-auto"
-                />
+                {qrImage.loading ? (
+                  <div className="h-52 w-52 rounded-xl bg-[#DAF1DE]/60 animate-pulse" aria-label="Loading QR code image" />
+                ) : qrImage.error ? (
+                  <p role="alert" className="h-52 w-52 flex items-center justify-center text-sm text-[#B3492B]">
+                    {qrImage.error}
+                  </p>
+                ) : (
+                  <img
+                    src={qrImage.src}
+                    alt="Adviser QR Code"
+                    onError={qrImage.handleImageError}
+                    className="h-52 w-52 object-contain mx-auto"
+                  />
+                )}
               </div>
               <div className="mt-4 space-y-1">
                 <p className="text-base font-medium text-[#0B2B26]">
@@ -329,7 +343,7 @@ export default function StudentTimetable() {
                 )}
               </div>
               <a
-                href={apiUrl(`/backend-online-enrollment/uploads/${qrData.qr_code}`)}
+                href={qrImage.src || undefined}
                 download
                 className="mt-4 inline-flex items-center gap-2 rounded-lg border border-[#235347]/15 text-sm text-[#0B2B26] px-4 py-2 hover:bg-[#DAF1DE]/40 transition-colors"
               >

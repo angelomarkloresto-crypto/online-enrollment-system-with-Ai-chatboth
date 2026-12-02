@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { apiUrl } from "../../config";
+import { useSectionQrImage } from "../../utils/sectionQrImage";
 
 const API_BASE = apiUrl("/backend-online-enrollment/student");
 const OCR_BASE = apiUrl("/backend-online-enrollment/ocr");
@@ -24,7 +25,6 @@ const EMPTY_FORM = {
 };
 
 export default function DonationPage() {
-  const lrn = localStorage.getItem("student_lrn") ?? localStorage.getItem("student_id") ?? "";
   const [section, setSection] = useState(null);
   const [qrLoading, setQrLoading] = useState(true);
   const [qrError, setQrError] = useState("");
@@ -43,22 +43,19 @@ export default function DonationPage() {
   const receiptOcrRequestRef = useRef(0);
   const receiptOcrControllerRef = useRef(null);
   const ocrFilledFieldsRef = useRef(new Set());
+  const qrImageUrl = section?.section_id
+    ? `${API_BASE}/get_section_qr.php?image=1`
+    : "";
+  const qrImage = useSectionQrImage(qrImageUrl, section?.updated_at ?? "");
 
   useEffect(() => {
     const controller = new AbortController();
 
     async function loadSectionQr() {
-      if (!lrn) {
-        setQrError("Your LRN is not available. Please sign in again.");
-        setQrLoading(false);
-        return;
-      }
-
       setQrLoading(true);
       setQrError("");
       try {
-        const params = new URLSearchParams({ lrn });
-        const response = await fetch(`${API_BASE}/get_section_qr.php?${params}`, {
+        const response = await fetch(`${API_BASE}/get_section_qr.php`, {
           credentials: "include",
           signal: controller.signal,
         });
@@ -77,7 +74,7 @@ export default function DonationPage() {
 
     loadSectionQr();
     return () => controller.abort();
-  }, [lrn]);
+  }, []);
 
   useEffect(() => {
     if (!receipt) {
@@ -311,12 +308,19 @@ export default function DonationPage() {
         ) : section ? (
           <div className={`mt-4 flex flex-col gap-4 ${qrZoomed ? "items-center" : "sm:flex-row sm:items-center"}`}>
             <div className={`flex ${qrZoomed ? "flex-col items-center" : "items-center"} gap-3`}>
-              <img
-                src={apiUrl(`/backend-online-enrollment/uploads/${section.qr_code}`)}
-                alt={`Donation QR code for Grade ${section.grade_level}, ${section.section_name}`}
-                className={`${qrZoomed ? "h-72 w-72 sm:h-96 sm:w-96" : "h-48 w-48"} max-w-full rounded-xl border border-[#D9E8D5] bg-[#FAFAF5] object-contain p-2`}
-              />
-              {qrZoomed ? (
+              {qrImage.loading ? (
+                <div className={`${qrZoomed ? "h-72 w-72 sm:h-96 sm:w-96" : "h-48 w-48"} rounded-xl bg-[#EFF4ED] animate-pulse`} aria-label="Loading QR code image" />
+              ) : qrImage.error ? (
+                <p role="alert" className="max-w-xs text-sm text-[#B3492B]">{qrImage.error}</p>
+              ) : (
+                <img
+                  src={qrImage.src}
+                  alt={`Donation QR code for Grade ${section.grade_level}, ${section.section_name}`}
+                  onError={qrImage.handleImageError}
+                  className={`${qrZoomed ? "h-72 w-72 sm:h-96 sm:w-96" : "h-48 w-48"} max-w-full rounded-xl border border-[#D9E8D5] bg-[#FAFAF5] object-contain p-2`}
+                />
+              )}
+              {qrImage.error ? null : qrZoomed ? (
                 <div className="flex flex-wrap justify-center gap-2">
                   <button
                     type="button"
