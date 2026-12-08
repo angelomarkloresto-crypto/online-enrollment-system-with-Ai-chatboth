@@ -406,7 +406,7 @@ export default async function handler(request, response) {
   const secret = process.env.GEMINI_OCR_PROXY_SECRET;
   if (typeof secret !== "string"
     || !/^[A-Za-z0-9._~-]{32,256}$/.test(secret)) {
-    send(response, new ProxyFailure(503, "api_key_missing"));
+    send(response, new ProxyFailure(503, "configuration_error"));
     return;
   }
   if (!isAuthorized(request, secret)) {
@@ -436,7 +436,7 @@ export default async function handler(request, response) {
   }
   const supabaseUrl = process.env.SUPABASE_URL;
   if (typeof supabaseUrl !== "string" || supabaseUrl.length === 0) {
-    send(response, new ProxyFailure(503, "api_key_missing"));
+    send(response, new ProxyFailure(503, "configuration_error"));
     return;
   }
 

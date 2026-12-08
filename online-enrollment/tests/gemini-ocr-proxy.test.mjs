@@ -152,7 +152,7 @@ async function withMockTimers(callback) {
   }
 }
 
-test("retrieves a validated image and sends the existing OCR schema to Gemini", async () =>
+test("reads the runtime Gemini key and sends the existing OCR schema to Gemini", async () =>
   withEnvironment(async () => {
     const calls = [];
     globalThis.fetch = async (url, options) => {
@@ -484,6 +484,30 @@ test("returns configuration errors when the server-side Gemini key is missing", 
     assert.equal(result.payload.error_category, "api_key_missing");
     assert.equal(fetchCalled, false);
     assert.equal(result.body.includes(secret), false);
+  }));
+
+test("does not misreport missing proxy or Supabase configuration as a missing Gemini key", async () =>
+  withEnvironment(async () => {
+    let fetchCalled = false;
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return storageResponse();
+    };
+
+    delete process.env.GEMINI_OCR_PROXY_SECRET;
+    const missingProxySecret = await invoke();
+    process.env.GEMINI_OCR_PROXY_SECRET = secret;
+
+    delete process.env.SUPABASE_URL;
+    const missingSupabaseUrl = await invoke();
+
+    for (const result of [missingProxySecret, missingSupabaseUrl]) {
+      assert.equal(result.statusCode, 503);
+      assert.equal(result.payload.error_category, "configuration_error");
+      assert.equal(result.body.includes(secret), false);
+      assert.equal(result.body.includes(apiKey), false);
+    }
+    assert.equal(fetchCalled, false);
   }));
 
 test("configures the OCR function for 60 seconds and preserves the SPA rewrite", async () => {
