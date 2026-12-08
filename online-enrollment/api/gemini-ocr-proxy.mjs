@@ -3,6 +3,8 @@ import { timingSafeEqual } from "node:crypto";
 const GEMINI_API_BASE_URL =
   "https://generativelanguage.googleapis.com/v1beta/models/";
 const REQUEST_TIMEOUT_MS = 55_000;
+const MAX_GEMINI_ATTEMPTS = 2;
+const GEMINI_RETRY_DELAY_MS = 250;
 const MAX_REQUEST_BODY_BYTES = 8 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_GEMINI_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -401,6 +403,35 @@ async function readGeminiResponse(response, controller) {
   }
 }
 
+function waitForRetry(delayMs, signal) {
+  return new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new ProxyFailure(
+        504,
+        "upstream_timeout",
+        null,
+        null,
+        null,
+        "request_timeout",
+      ));
+    };
+
+    timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, delayMs);
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
 function extractCandidates(providerBody) {
   const candidate = providerBody?.candidates?.[0];
   if (!candidate
@@ -536,74 +567,84 @@ export default async function handler(request, response) {
       throw new ProxyFailure(400, "unsupported_image_format");
     }
 
-    let geminiResponse;
-    try {
-      geminiResponse = await fetch(
-        `${GEMINI_API_BASE_URL}${encodeURIComponent(requestBody.model)}:generateContent`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify({
-            contents: [{
-              parts: [
-                { text: EXTRACTION_PROMPT },
-                {
-                  inlineData: {
-                    mimeType,
-                    data: imageBytes.toString("base64"),
-                  },
-                },
-              ],
-            }],
-            generationConfig: {
-              responseMimeType: "application/json",
-              responseSchema: RESPONSE_SCHEMA,
-              maxOutputTokens: 8192,
+    const geminiUrl =
+      `${GEMINI_API_BASE_URL}${encodeURIComponent(requestBody.model)}:generateContent`;
+    const geminiRequest = {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { text: EXTRACTION_PROMPT },
+            {
+              inlineData: {
+                mimeType,
+                data: imageBytes.toString("base64"),
+              },
             },
-          }),
-          signal: controller.signal,
+          ],
+        }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: RESPONSE_SCHEMA,
+          maxOutputTokens: 8192,
         },
-      );
-    } catch {
-      if (controller.signal.aborted) {
-        throw new ProxyFailure(
-          504,
-          "upstream_timeout",
-          null,
-          null,
-          null,
-          "request_timeout",
-        );
-      }
-      throw new ProxyFailure(502, "network_error");
-    }
+      }),
+      signal: controller.signal,
+    };
 
-    let providerBody;
-    if (geminiResponse.ok) {
-      providerBody = await readGeminiResponse(geminiResponse, controller);
-      sendSuccess(response, extractCandidates(providerBody));
-      return;
-    }
-
-    let providerErrorBody = null;
-    try {
-      providerErrorBody = await readGeminiResponse(geminiResponse, controller);
-    } catch {
-      if (controller.signal.aborted) {
-        throw new ProxyFailure(
-          504,
-          "upstream_timeout",
-          null,
-          null,
-          null,
-          "request_timeout",
-        );
+    for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt++) {
+      let geminiResponse;
+      try {
+        geminiResponse = await fetch(geminiUrl, geminiRequest);
+      } catch {
+        if (controller.signal.aborted) {
+          throw new ProxyFailure(
+            504,
+            "upstream_timeout",
+            null,
+            null,
+            null,
+            "request_timeout",
+          );
+        }
+        throw new ProxyFailure(502, "network_error");
       }
+
+      if (geminiResponse.ok) {
+        const providerBody = await readGeminiResponse(geminiResponse, controller);
+        sendSuccess(response, extractCandidates(providerBody));
+        return;
+      }
+
+      let providerErrorBody = null;
+      try {
+        providerErrorBody = await readGeminiResponse(geminiResponse, controller);
+      } catch {
+        if (controller.signal.aborted) {
+          throw new ProxyFailure(
+            504,
+            "upstream_timeout",
+            null,
+            null,
+            null,
+            "request_timeout",
+          );
+        }
+      }
+
+      const providerFailure = getProviderDiagnostics(geminiResponse, providerErrorBody);
+      if (geminiResponse.status === 503
+        && providerFailure.providerStatus === "UNAVAILABLE"
+        && attempt < MAX_GEMINI_ATTEMPTS) {
+        await waitForRetry(GEMINI_RETRY_DELAY_MS, controller.signal);
+        continue;
+      }
+      throw providerFailure;
     }
-    throw getProviderDiagnostics(geminiResponse, providerErrorBody);
   } catch (error) {
     if (error instanceof ProxyFailure) {
       send(response, error);

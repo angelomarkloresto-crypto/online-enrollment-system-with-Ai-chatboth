@@ -342,6 +342,167 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
     }
   }));
 
+test("retries a Gemini 503 UNAVAILABLE once and then returns the OCR result", async () =>
+  withEnvironment(async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const observedDelays = [];
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      observedDelays.push(delay);
+      return originalSetTimeout(callback, delay, ...args);
+    };
+    let storageCalls = 0;
+    let geminiCalls = 0;
+    const rawProviderMessage =
+      `temporary overload ${apiKey} ${secret} ${recognizedText}`;
+    globalThis.fetch = async (url) => {
+      if (String(url) === imageUrl) {
+        storageCalls++;
+        return storageResponse();
+      }
+      geminiCalls++;
+      if (geminiCalls === 1) {
+        return geminiResponse({
+          status: 503,
+          body: {
+            error: {
+              code: 503,
+              status: "UNAVAILABLE",
+              message: rawProviderMessage,
+            },
+          },
+        });
+      }
+      return geminiResponse();
+    };
+
+    try {
+      const result = await invoke();
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.payload.candidates[0].finishReason, "STOP");
+      assert.equal(storageCalls, 1);
+      assert.equal(geminiCalls, 2);
+      assert.equal(observedDelays.filter((delay) => delay === 250).length, 1);
+      assert.equal(result.body.includes(rawProviderMessage), false);
+      assert.equal(result.body.includes(apiKey), false);
+      assert.equal(result.body.includes(secret), false);
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+  }));
+
+test("bounds 503 UNAVAILABLE retries and does not retry other provider or network failures", async () =>
+  withEnvironment(async () => {
+    const cases = [
+      {
+        name: "exhausted unavailable",
+        fetchGemini: () => geminiResponse({
+          status: 503,
+          body: {
+            error: {
+              code: 503,
+              status: "UNAVAILABLE",
+              message: `temporary ${secret} ${apiKey}`,
+            },
+          },
+        }),
+        expectedGeminiCalls: 2,
+        expectedStatus: 503,
+        expectedCategory: "provider_error",
+        expectedProviderStatus: "UNAVAILABLE",
+      },
+      {
+        name: "non-retryable provider status",
+        fetchGemini: () => geminiResponse({
+          status: 503,
+          body: {
+            error: {
+              code: 503,
+              status: "INTERNAL",
+              message: `internal ${secret} ${apiKey}`,
+            },
+          },
+        }),
+        expectedGeminiCalls: 1,
+        expectedStatus: 503,
+        expectedCategory: "provider_error",
+        expectedProviderStatus: "INTERNAL",
+      },
+      {
+        name: "network failure",
+        fetchGemini: () => {
+          throw new Error(`private ${secret} ${apiKey} ${imageUrl}`);
+        },
+        expectedGeminiCalls: 1,
+        expectedStatus: 502,
+        expectedCategory: "network_error",
+        expectedProviderStatus: null,
+      },
+    ];
+
+    for (const fixture of cases) {
+      let geminiCalls = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url) === imageUrl) return storageResponse();
+        geminiCalls++;
+        return fixture.fetchGemini();
+      };
+
+      const result = await invoke();
+      assert.equal(result.statusCode, fixture.expectedStatus, fixture.name);
+      assert.equal(result.payload.error_category, fixture.expectedCategory, fixture.name);
+      assert.equal(
+        result.payload.provider_status,
+        fixture.expectedProviderStatus,
+        fixture.name,
+      );
+      assert.equal(geminiCalls, fixture.expectedGeminiCalls, fixture.name);
+      assert.equal(result.payload.provider_code, fixture.expectedStatus === 503 ? 503 : null);
+      assert.equal(result.body.includes(secret), false);
+      assert.equal(result.body.includes(apiKey), false);
+      assert.equal(result.body.includes(imageUrl), false);
+    }
+  }));
+
+test("keeps the overall request deadline active during retry backoff", async () =>
+  withEnvironment(async () =>
+    withMockTimers(async ({ timers, cleared }) => {
+      let geminiCalls = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url) === imageUrl) return storageResponse();
+        geminiCalls++;
+        return geminiResponse({
+          status: 503,
+          body: {
+            error: {
+              code: 503,
+              status: "UNAVAILABLE",
+              message: "temporarily unavailable",
+            },
+          },
+        });
+      };
+
+      const requestPromise = invoke();
+      let retryTimer;
+      for (let poll = 0; poll < 100 && !retryTimer; poll++) {
+        await new Promise((resolve) => setImmediate(resolve));
+        retryTimer = [...timers.entries()]
+          .find(([, timer]) => timer.delay === 250);
+      }
+      assert.ok(retryTimer, "the transient 503 should schedule its bounded backoff");
+      const [requestTimerId, requestTimer] = [...timers.entries()]
+        .find(([, timer]) => timer.delay === 55_000);
+      requestTimer.callback();
+      const result = await requestPromise;
+
+      assert.equal(result.statusCode, 504);
+      assert.equal(result.payload.error_category, "upstream_timeout");
+      assert.equal(geminiCalls, 1);
+      assert.equal(cleared.includes(retryTimer[0]), true);
+      assert.equal(cleared.includes(requestTimerId), true);
+    }),
+  ));
+
 test("rejects malformed Gemini responses without returning raw response content", async () =>
   withEnvironment(async () => {
     const privateProviderBody = `malformed ${apiKey} ${secret} ${recognizedText}`;
