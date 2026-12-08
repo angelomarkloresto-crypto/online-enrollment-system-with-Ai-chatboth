@@ -22,6 +22,7 @@ function makeRequest({
   transferEncoding,
   streamChunks = [],
   requestStream,
+  query = {},
 } = {}) {
   const headers = {};
   if (authorization !== null) {
@@ -39,6 +40,7 @@ function makeRequest({
   const request = requestStream || Readable.from(streamChunks);
   request.method = method;
   request.headers = headers;
+  request.query = query;
   if (body !== undefined) {
     request.body = body;
   }
@@ -179,6 +181,117 @@ test("sends the fixed prompt and reports Gemini HTTP 200 without exposing creden
       provider_message: null,
     });
   }));
+
+test("sends a bounded synthetic PNG report card in image mode", async () =>
+  withEnvironment(async () => {
+    let capturedUrl;
+    let capturedOptions;
+    globalThis.fetch = async (url, options) => {
+      capturedUrl = url;
+      capturedOptions = options;
+      return providerResponse(200);
+    };
+
+    const result = await invokeHandler({ query: { mode: "image" } });
+    const payload = JSON.parse(capturedOptions.body);
+    const [promptPart, imagePart] = payload.contents[0].parts;
+    const imageBytes = Buffer.from(imagePart.inlineData.data, "base64");
+
+    assert.equal(result.statusCode, 200);
+    assert.equal(
+      capturedUrl,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+    );
+    assert.equal(capturedOptions.method, "POST");
+    assert.match(promptPart.text, /fictional sample report card/i);
+    assert.equal(imagePart.inlineData.mimeType, "image/png");
+    assert.equal(imageBytes.length > 0, true);
+    assert.equal(imageBytes.length <= 32 * 1024, true);
+    assert.deepEqual([...imageBytes.subarray(0, 8)], [
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+    assert.equal(result.body.includes(imagePart.inlineData.data), false);
+  }));
+
+test("sanitizes Gemini provider errors for image mode", async () =>
+  withEnvironment(async () => {
+    const sensitiveDetails = `private ${apiKey} ${sharedSecret}`;
+    globalThis.fetch = async () =>
+      providerResponse(400, {
+        code: 400,
+        status: "FAILED_PRECONDITION",
+        message: "User location is not supported for the API use",
+        details: sensitiveDetails,
+      });
+
+    const result = await invokeHandler({ query: { mode: "image" } });
+
+    assert.equal(result.statusCode, 400);
+    assert.equal(result.payload.error_category, "unsupported_location");
+    assert.equal(result.payload.provider_code, 400);
+    assert.equal(result.payload.provider_status, "FAILED_PRECONDITION");
+    assert.equal(result.body.includes(sensitiveDetails), false);
+    assert.equal(result.body.includes(apiKey), false);
+    assert.equal(result.body.includes(sharedSecret), false);
+  }));
+
+test("rejects malformed image-test modes and request bodies", async () =>
+  withEnvironment(async () => {
+    let fetchCalled = false;
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return providerResponse(200);
+    };
+
+    const invalidMode = await invokeHandler({
+      query: { mode: "image", prompt: "caller-controlled" },
+    });
+    const withBody = await invokeHandler({
+      query: { mode: "image" },
+      body: "caller image or prompt",
+    });
+
+    assert.equal(invalidMode.statusCode, 400);
+    assert.equal(invalidMode.payload.error_category, "invalid_request");
+    assert.equal(withBody.statusCode, 400);
+    assert.equal(withBody.payload.error_category, "invalid_request");
+    assert.equal(fetchCalled, false);
+  }));
+
+test("applies the Gemini timeout to image-mode requests", async () =>
+  withEnvironment(async () =>
+    withMockTimers(async ({ timeouts, cleared }) => {
+      let requestStarted;
+      const started = new Promise((resolve) => {
+        requestStarted = resolve;
+      });
+      let fetchCalled = false;
+      globalThis.fetch = async (_url, options) => {
+        fetchCalled = true;
+        requestStarted();
+        return new Promise((_resolve, reject) => {
+          options.signal.addEventListener(
+            "abort",
+            () => reject(new Error("private timeout detail")),
+            { once: true },
+          );
+        });
+      };
+
+      const requestPromise = invokeHandler({ query: { mode: "image" } });
+      await started;
+      const [timerId, timer] = timeouts.entries().next().value;
+      assert.equal(timer.delay, 15_000);
+      timer.callback();
+      const result = await requestPromise;
+
+      assert.equal(fetchCalled, true);
+      assert.equal(result.statusCode, 504);
+      assert.equal(result.payload.error_category, "timeout");
+      assert.equal(cleared.includes(timerId), true);
+      assert.equal(result.body.includes("private timeout detail"), false);
+    }),
+  ));
 
 test("returns sanitized diagnostics for Gemini unsupported-location HTTP 400", async () =>
   withEnvironment(async () => {
