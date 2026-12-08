@@ -6,6 +6,7 @@ import {
   enrollmentDisclosurePayload,
   validateLearnerDisclosures,
 } from "../../utils/learnerDisclosures";
+import { getEnrollmentPeriodOptions } from "../../utils/enrollmentEligibilityOptions";
 import LearnerDisclosureFields from "../../components/LearnerDisclosureFields";
 
 
@@ -36,7 +37,10 @@ export default function EnrollmentForm({ onBack }) {
       setPeriodsLoading(true);
       setPeriodsError("");
       try {
-        const response = await fetch(`${getStudentApiBase()}/get_enrollment_periods.php`, { credentials: "include" });
+        const response = await fetch(
+          `${getStudentApiBase()}/get_enrollment_periods.php?student_type=Old`,
+          { credentials: "include" },
+        );
         const data = await response.json();
         if (!response.ok || !data.success) {
           throw new Error(data.message || "Enrollment availability could not be checked.");
@@ -74,12 +78,19 @@ export default function EnrollmentForm({ onBack }) {
 }
 
 function EnrollmentPeriodPicker({ periods, loading, error, onBack, onSelect }) {
+  const [selectedOptions, setSelectedOptions] = useState({});
+
   function canEnroll(period) {
     const latestStatus = String(period.latest_attempt?.status || "").toLowerCase();
     return String(period.status).toLowerCase() === "open"
       && period.eligible === true
+      && getEnrollmentPeriodOptions(period).length > 0
       && latestStatus !== "pending"
       && latestStatus !== "approved";
+  }
+
+  function optionKey(option) {
+    return `${option.grade_level}:${option.semester || ""}`;
   }
 
   function periodStatus(period) {
@@ -127,6 +138,9 @@ function EnrollmentPeriodPicker({ periods, loading, error, onBack, onSelect }) {
           <div className="space-y-3">
             {periods.map((period) => {
               const eligibleNow = canEnroll(period);
+              const eligibleOptions = getEnrollmentPeriodOptions(period);
+              const selectedKey = selectedOptions[period.enrollment_period_id] || optionKey(eligibleOptions[0] || {});
+              const selectedOption = eligibleOptions.find((option) => optionKey(option) === selectedKey);
               const coverage = period.coverage === "shs_second_semester"
                 ? "Senior High School · 2nd Semester"
                 : "All Grade Levels";
@@ -136,10 +150,29 @@ function EnrollmentPeriodPicker({ periods, loading, error, onBack, onSelect }) {
                     <div className="min-w-0">
                       <h3 className="text-lg font-medium text-[#0B2B26]" style={{ fontFamily: "'Fraunces', serif" }}>{period.school_year}</h3>
                       <p className="mt-0.5 text-sm text-[#0B2B26]/70">{coverage} · {period.semester || "Semester unavailable"}</p>
-                      {period.eligible_grade_level && (
+                      {eligibleOptions.length === 1 && (
                         <p className="mt-1 text-sm font-medium text-[#0B2B26]">
-                          Eligible grade: {period.eligible_grade_level}{period.eligible_semester ? ` · ${period.eligible_semester}` : ""}
+                          Eligible grade: {eligibleOptions[0].grade_level}{eligibleOptions[0].semester ? ` · ${eligibleOptions[0].semester}` : ""}
                         </p>
+                      )}
+                      {eligibleOptions.length > 1 && (
+                        <label className="mt-2 block text-sm font-medium text-[#0B2B26]">
+                          Eligible grade and semester
+                          <select
+                            value={selectedKey}
+                            onChange={(event) => setSelectedOptions((previous) => ({
+                              ...previous,
+                              [period.enrollment_period_id]: event.target.value,
+                            }))}
+                            className="mt-1 block w-full rounded-lg border border-[#0B2B26]/30 bg-white px-3 py-2 text-sm"
+                          >
+                            {eligibleOptions.map((option) => (
+                              <option key={optionKey(option)} value={optionKey(option)}>
+                                Grade {option.grade_level}{option.semester ? ` · ${option.semester}` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                       )}
                     </div>
                     <span className={`w-fit rounded-full px-3 py-1 text-xs font-semibold ${eligibleNow ? "bg-[#0B2B26] text-white" : "bg-white/50 text-[#0B2B26]"}`}>
@@ -155,7 +188,11 @@ function EnrollmentPeriodPicker({ periods, loading, error, onBack, onSelect }) {
                   {eligibleNow && (
                     <button
                       type="button"
-                      onClick={() => onSelect(period)}
+                      onClick={() => onSelect({
+                        ...period,
+                        eligible_grade_level: selectedOption?.grade_level,
+                        eligible_semester: selectedOption?.semester,
+                      })}
                       className="mt-4 rounded-lg bg-[#0B2B26] px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#051F20]"
                     >
                       {String(period.latest_attempt?.status || "").toLowerCase() === "rejected" ? "Revise and Resubmit" : "Start Enrollment"}
@@ -180,7 +217,7 @@ function EnrollmentWizard({ onBack, enrollmentPeriod, onChangePeriod }) {
   const [enrollInfo, setEnrollInfo] = useState(() => {
     const gradeLevel = String(enrollmentPeriod.eligible_grade_level || "");
     return {
-      student_type: gradeLevel === "7" ? "New Jr High" : "Returning",
+      student_type: "Old",
       grade_level: gradeLevel,
       semester: String(enrollmentPeriod.eligible_semester || ""),
       strand_id: "",

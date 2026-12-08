@@ -83,14 +83,14 @@ test("multiple matching open periods are ambiguous and never selected arbitraril
   });
 });
 
-test("both enrollment UIs use the shared options and Returning submission classification", async () => {
+test("the existing-student enrollment form uses the shared options and Old classification", async () => {
   const [registerSource, formSource] = await Promise.all([
     readFile(new URL("../src/pages/student/StudentRegister.jsx", import.meta.url), "utf8"),
     readFile(new URL("../src/pages/student/EnrollmentForm.jsx", import.meta.url), "utf8"),
   ]);
 
   assert.match(registerSource, /getStudentGradeOptions\(selected, schoolLevel, activePeriods\)/);
-  assert.match(formSource, /get_enrollment_periods\.php\?student_type=Returning/);
+  assert.match(formSource, /get_enrollment_periods\.php\?student_type=Old/);
   assert.match(formSource, /getEnrollmentPeriodOptions\(period\)/);
-  assert.match(formSource, /student_type:\s*"Returning"/);
+  assert.match(formSource, /student_type:\s*"Old"/);
 });
