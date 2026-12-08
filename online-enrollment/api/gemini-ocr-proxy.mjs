@@ -26,6 +26,18 @@ const PROVIDER_STATUSES = new Set([
   "UNIMPLEMENTED",
   "UNKNOWN",
 ]);
+const SAFE_ERROR_MESSAGES = new Map([
+  ["api_key_missing", "GEMINI_API_KEY_MISSING"],
+  ["authentication_error", "PROXY_AUTHENTICATION_FAILED"],
+  ["configuration_error", "OCR_PROXY_CONFIGURATION_ERROR"],
+  ["invalid_provider_response", "GEMINI_RESPONSE_INVALID"],
+  ["invalid_request", "OCR_REQUEST_INVALID"],
+  ["network_error", "UPSTREAM_NETWORK_FAILURE"],
+  ["provider_error", "GEMINI_PROVIDER_FAILURE"],
+  ["rate_limited", "GEMINI_RATE_LIMITED"],
+  ["unsupported_image_format", "OCR_IMAGE_UNSUPPORTED"],
+  ["upstream_timeout", "UPSTREAM_REQUEST_TIMEOUT"],
+]);
 const EXTRACTION_PROMPT = [
   "Read the attached document image. Transcribe all visible text faithfully into recognized_text, preserving headings and table rows in Markdown.",
   "Do not infer, correct, complete, or guess any name, learner number, suffix, or grade. Return null for every absent or unreadable field.",
@@ -73,6 +85,7 @@ class ProxyFailure extends Error {
     providerStatus = null,
     providerReason = null,
     timeoutKind = null,
+    errorMessage = null,
   ) {
     super(category);
     this.status = status;
@@ -81,6 +94,9 @@ class ProxyFailure extends Error {
     this.providerStatus = providerStatus;
     this.providerReason = providerReason;
     this.timeoutKind = timeoutKind;
+    this.errorMessage = errorMessage
+      ?? SAFE_ERROR_MESSAGES.get(category)
+      ?? "OCR_PROXY_FAILURE";
   }
 }
 
@@ -92,6 +108,7 @@ function send(response, failure) {
     success: false,
     http_status: failure.status,
     error_category: failure.category,
+    error_message: failure.errorMessage,
     timeout_kind: failure.timeoutKind,
     provider_code: failure.providerCode,
     provider_status: failure.providerStatus,
@@ -406,7 +423,15 @@ export default async function handler(request, response) {
   const secret = process.env.GEMINI_OCR_PROXY_SECRET;
   if (typeof secret !== "string"
     || !/^[A-Za-z0-9._~-]{32,256}$/.test(secret)) {
-    send(response, new ProxyFailure(503, "configuration_error"));
+    send(response, new ProxyFailure(
+      503,
+      "configuration_error",
+      null,
+      null,
+      null,
+      null,
+      "PROXY_SECRET_MISSING_OR_INVALID",
+    ));
     return;
   }
   if (!isAuthorized(request, secret)) {
@@ -431,12 +456,28 @@ export default async function handler(request, response) {
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (typeof apiKey !== "string" || apiKey.length === 0) {
-    send(response, new ProxyFailure(503, "api_key_missing"));
+    send(response, new ProxyFailure(
+      503,
+      "api_key_missing",
+      null,
+      null,
+      null,
+      null,
+      "GEMINI_API_KEY_MISSING",
+    ));
     return;
   }
   const supabaseUrl = process.env.SUPABASE_URL;
   if (typeof supabaseUrl !== "string" || supabaseUrl.length === 0) {
-    send(response, new ProxyFailure(503, "configuration_error"));
+    send(response, new ProxyFailure(
+      503,
+      "configuration_error",
+      null,
+      null,
+      null,
+      null,
+      "SUPABASE_URL_MISSING",
+    ));
     return;
   }
 

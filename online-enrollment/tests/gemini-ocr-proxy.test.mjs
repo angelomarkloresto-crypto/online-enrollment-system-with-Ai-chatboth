@@ -482,11 +482,12 @@ test("returns configuration errors when the server-side Gemini key is missing", 
     const result = await invoke();
     assert.equal(result.statusCode, 503);
     assert.equal(result.payload.error_category, "api_key_missing");
+    assert.equal(result.payload.error_message, "GEMINI_API_KEY_MISSING");
     assert.equal(fetchCalled, false);
     assert.equal(result.body.includes(secret), false);
   }));
 
-test("does not misreport missing proxy or Supabase configuration as a missing Gemini key", async () =>
+test("reports the exact missing proxy configuration without exposing credentials", async () =>
   withEnvironment(async () => {
     let fetchCalled = false;
     globalThis.fetch = async () => {
@@ -496,17 +497,28 @@ test("does not misreport missing proxy or Supabase configuration as a missing Ge
 
     delete process.env.GEMINI_OCR_PROXY_SECRET;
     const missingProxySecret = await invoke();
+    process.env.GEMINI_OCR_PROXY_SECRET = "invalid";
+    const invalidProxySecret = await invoke();
     process.env.GEMINI_OCR_PROXY_SECRET = secret;
 
     delete process.env.SUPABASE_URL;
     const missingSupabaseUrl = await invoke();
 
-    for (const result of [missingProxySecret, missingSupabaseUrl]) {
+    for (const result of [missingProxySecret, invalidProxySecret, missingSupabaseUrl]) {
       assert.equal(result.statusCode, 503);
       assert.equal(result.payload.error_category, "configuration_error");
       assert.equal(result.body.includes(secret), false);
       assert.equal(result.body.includes(apiKey), false);
     }
+    assert.equal(
+      missingProxySecret.payload.error_message,
+      "PROXY_SECRET_MISSING_OR_INVALID",
+    );
+    assert.equal(
+      invalidProxySecret.payload.error_message,
+      "PROXY_SECRET_MISSING_OR_INVALID",
+    );
+    assert.equal(missingSupabaseUrl.payload.error_message, "SUPABASE_URL_MISSING");
     assert.equal(fetchCalled, false);
   }));
 
