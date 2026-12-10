@@ -102,6 +102,31 @@ class ProxyFailure extends Error {
   }
 }
 
+function logGeminiAttempt({
+  attempt,
+  httpStatus,
+  providerStatus,
+  startedAt,
+  willRetry,
+}) {
+  console.error(JSON.stringify({
+    event: "gemini_ocr_attempt",
+    attempt,
+    max_attempts: MAX_GEMINI_ATTEMPTS,
+    http_status: httpStatus,
+    provider_status: providerStatus,
+    elapsed_ms: Math.max(0, Date.now() - startedAt),
+    will_retry: willRetry,
+  }));
+}
+
+function logFinalFailure(failure) {
+  console.error(JSON.stringify({
+    event: "gemini_ocr_final_failure",
+    category: failure.category,
+  }));
+}
+
 function send(response, failure) {
   response.statusCode = failure.status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -597,10 +622,18 @@ export default async function handler(request, response) {
     };
 
     for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt++) {
+      const attemptStartedAt = Date.now();
       let geminiResponse;
       try {
         geminiResponse = await fetch(geminiUrl, geminiRequest);
       } catch {
+        logGeminiAttempt({
+          attempt,
+          httpStatus: null,
+          providerStatus: null,
+          startedAt: attemptStartedAt,
+          willRetry: false,
+        });
         if (controller.signal.aborted) {
           throw new ProxyFailure(
             504,
@@ -615,8 +648,28 @@ export default async function handler(request, response) {
       }
 
       if (geminiResponse.ok) {
-        const providerBody = await readGeminiResponse(geminiResponse, controller);
-        sendSuccess(response, extractCandidates(providerBody));
+        let candidates;
+        try {
+          const providerBody = await readGeminiResponse(geminiResponse, controller);
+          candidates = extractCandidates(providerBody);
+        } catch (error) {
+          logGeminiAttempt({
+            attempt,
+            httpStatus: geminiResponse.status,
+            providerStatus: null,
+            startedAt: attemptStartedAt,
+            willRetry: false,
+          });
+          throw error;
+        }
+        logGeminiAttempt({
+          attempt,
+          httpStatus: geminiResponse.status,
+          providerStatus: null,
+          startedAt: attemptStartedAt,
+          willRetry: false,
+        });
+        sendSuccess(response, candidates);
         return;
       }
 
@@ -625,6 +678,13 @@ export default async function handler(request, response) {
         providerErrorBody = await readGeminiResponse(geminiResponse, controller);
       } catch {
         if (controller.signal.aborted) {
+          logGeminiAttempt({
+            attempt,
+            httpStatus: geminiResponse.status,
+            providerStatus: null,
+            startedAt: attemptStartedAt,
+            willRetry: false,
+          });
           throw new ProxyFailure(
             504,
             "upstream_timeout",
@@ -637,9 +697,17 @@ export default async function handler(request, response) {
       }
 
       const providerFailure = getProviderDiagnostics(geminiResponse, providerErrorBody);
-      if (geminiResponse.status === 503
+      const willRetry = geminiResponse.status === 503
         && providerFailure.providerStatus === "UNAVAILABLE"
-        && attempt < MAX_GEMINI_ATTEMPTS) {
+        && attempt < MAX_GEMINI_ATTEMPTS;
+      logGeminiAttempt({
+        attempt,
+        httpStatus: geminiResponse.status,
+        providerStatus: providerFailure.providerStatus,
+        startedAt: attemptStartedAt,
+        willRetry,
+      });
+      if (willRetry) {
         await waitForRetry(
           GEMINI_RETRY_DELAY_MS * (2 ** (attempt - 1)),
           controller.signal,
@@ -649,20 +717,23 @@ export default async function handler(request, response) {
       throw providerFailure;
     }
   } catch (error) {
+    let failure;
     if (error instanceof ProxyFailure) {
-      send(response, error);
+      failure = error;
     } else if (controller.signal.aborted) {
-      send(response, new ProxyFailure(
+      failure = new ProxyFailure(
         504,
         "upstream_timeout",
         null,
         null,
         null,
         "request_timeout",
-      ));
+      );
     } else {
-      send(response, new ProxyFailure(502, "network_error"));
+      failure = new ProxyFailure(502, "network_error");
     }
+    logFinalFailure(failure);
+    send(response, failure);
   } finally {
     clearTimeout(timeout);
   }

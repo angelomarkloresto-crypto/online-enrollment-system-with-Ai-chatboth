@@ -70,10 +70,12 @@ async function withEnvironment(callback) {
     apiKey: process.env.GEMINI_API_KEY,
     supabaseUrl: process.env.SUPABASE_URL,
     fetch: globalThis.fetch,
+    consoleError: console.error,
   };
   process.env.GEMINI_OCR_PROXY_SECRET = secret;
   process.env.GEMINI_API_KEY = apiKey;
   process.env.SUPABASE_URL = projectUrl;
+  console.error = () => {};
   try {
     return await callback();
   } finally {
@@ -86,6 +88,7 @@ async function withEnvironment(callback) {
       else process.env[key] = value;
     }
     globalThis.fetch = previous.fetch;
+    console.error = previous.consoleError;
   }
 }
 
@@ -127,6 +130,21 @@ function geminiResponse({
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+function assertDiagnosticsDoNotContainSensitiveData(diagnostics) {
+  const serialized = JSON.stringify(diagnostics);
+  for (const sensitiveValue of [
+    apiKey,
+    secret,
+    imageUrl,
+    imageBytes.toString("base64"),
+    recognizedText,
+    "private-signed-token",
+    "Sample Learner",
+  ]) {
+    assert.equal(serialized.includes(sensitiveValue), false);
+  }
 }
 
 async function withMockTimers(callback) {
@@ -345,11 +363,14 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
 test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async () =>
   withEnvironment(async () => {
     const originalSetTimeout = globalThis.setTimeout;
+    const originalConsoleError = console.error;
     const observedDelays = [];
+    const diagnostics = [];
     globalThis.setTimeout = (callback, delay, ...args) => {
       observedDelays.push(delay);
       return originalSetTimeout(callback, delay, ...args);
     };
+    console.error = (entry) => diagnostics.push(JSON.parse(entry));
     let storageCalls = 0;
     let geminiCalls = 0;
     const rawProviderMessage =
@@ -382,11 +403,37 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
       assert.equal(storageCalls, 1);
       assert.equal(geminiCalls, 2);
       assert.equal(observedDelays.filter((delay) => delay === 250).length, 1);
+      const attempts = diagnostics.filter(
+        (entry) => entry.event === "gemini_ocr_attempt",
+      );
+      assert.equal(attempts.length, 2);
+      assert.deepEqual(
+        attempts.map((entry) => [
+          entry.attempt,
+          entry.max_attempts,
+          entry.http_status,
+          entry.provider_status,
+          entry.will_retry,
+        ]),
+        [
+          [1, 3, 503, "UNAVAILABLE", true],
+          [2, 3, 200, null, false],
+        ],
+      );
+      assert.ok(attempts.every(
+        (entry) => Number.isFinite(entry.elapsed_ms) && entry.elapsed_ms >= 0,
+      ));
+      assert.equal(
+        diagnostics.some((entry) => entry.event === "gemini_ocr_final_failure"),
+        false,
+      );
+      assertDiagnosticsDoNotContainSensitiveData(diagnostics);
       assert.equal(result.body.includes(rawProviderMessage), false);
       assert.equal(result.body.includes(apiKey), false);
       assert.equal(result.body.includes(secret), false);
     } finally {
       globalThis.setTimeout = originalSetTimeout;
+      console.error = originalConsoleError;
     }
   }));
 
@@ -427,6 +474,68 @@ test("retries twice after consecutive Gemini 503 UNAVAILABLE responses", async (
       );
     } finally {
       globalThis.setTimeout = originalSetTimeout;
+    }
+  }));
+
+test("logs sanitized diagnostics for exhausted Gemini 503 UNAVAILABLE attempts", async () =>
+  withEnvironment(async () => {
+    const diagnostics = [];
+    const originalConsoleError = console.error;
+    console.error = (entry) => diagnostics.push(JSON.parse(entry));
+    let geminiCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url) === imageUrl) return storageResponse();
+      geminiCalls++;
+      return geminiResponse({
+        status: 503,
+        body: {
+          error: {
+            code: 503,
+            status: "UNAVAILABLE",
+            message: `temporary ${secret} ${apiKey} ${recognizedText}`,
+          },
+        },
+      });
+    };
+
+    try {
+      const result = await invoke();
+      const attempts = diagnostics.filter(
+        (entry) => entry.event === "gemini_ocr_attempt",
+      );
+      const finalFailure = diagnostics.filter(
+        (entry) => entry.event === "gemini_ocr_final_failure",
+      );
+
+      assert.equal(result.statusCode, 503);
+      assert.equal(geminiCalls, 3);
+      assert.equal(attempts.length, 3);
+      assert.deepEqual(
+        attempts.map((entry) => [
+          entry.attempt,
+          entry.max_attempts,
+          entry.http_status,
+          entry.provider_status,
+          entry.will_retry,
+        ]),
+        [
+          [1, 3, 503, "UNAVAILABLE", true],
+          [2, 3, 503, "UNAVAILABLE", true],
+          [3, 3, 503, "UNAVAILABLE", false],
+        ],
+      );
+      assert.ok(attempts.every(
+        (entry) => Number.isFinite(entry.elapsed_ms) && entry.elapsed_ms >= 0,
+      ));
+      assert.deepEqual(finalFailure, [{
+        event: "gemini_ocr_final_failure",
+        category: "provider_error",
+      }]);
+      assertDiagnosticsDoNotContainSensitiveData(diagnostics);
+      assert.equal(result.body.includes(apiKey), false);
+      assert.equal(result.body.includes(secret), false);
+    } finally {
+      console.error = originalConsoleError;
     }
   }));
 
