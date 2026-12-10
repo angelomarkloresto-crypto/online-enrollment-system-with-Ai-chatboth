@@ -3,7 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 const GEMINI_API_BASE_URL =
   "https://generativelanguage.googleapis.com/v1beta/models/";
 const REQUEST_TIMEOUT_MS = 55_000;
-const MAX_GEMINI_ATTEMPTS = 2;
+const MAX_GEMINI_ATTEMPTS = 3;
 const GEMINI_RETRY_DELAY_MS = 250;
 const MAX_REQUEST_BODY_BYTES = 8 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -640,7 +640,10 @@ export default async function handler(request, response) {
       if (geminiResponse.status === 503
         && providerFailure.providerStatus === "UNAVAILABLE"
         && attempt < MAX_GEMINI_ATTEMPTS) {
-        await waitForRetry(GEMINI_RETRY_DELAY_MS, controller.signal);
+        await waitForRetry(
+          GEMINI_RETRY_DELAY_MS * (2 ** (attempt - 1)),
+          controller.signal,
+        );
         continue;
       }
       throw providerFailure;

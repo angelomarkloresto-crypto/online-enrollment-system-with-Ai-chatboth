@@ -342,7 +342,7 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
     }
   }));
 
-test("retries a Gemini 503 UNAVAILABLE once and then returns the OCR result", async () =>
+test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async () =>
   withEnvironment(async () => {
     const originalSetTimeout = globalThis.setTimeout;
     const observedDelays = [];
@@ -390,6 +390,46 @@ test("retries a Gemini 503 UNAVAILABLE once and then returns the OCR result", as
     }
   }));
 
+test("retries twice after consecutive Gemini 503 UNAVAILABLE responses", async () =>
+  withEnvironment(async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const observedDelays = [];
+    globalThis.setTimeout = (callback, delay, ...args) => {
+      observedDelays.push(delay);
+      return originalSetTimeout(callback, delay, ...args);
+    };
+    let geminiCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url) === imageUrl) return storageResponse();
+      geminiCalls++;
+      if (geminiCalls < 3) {
+        return geminiResponse({
+          status: 503,
+          body: {
+            error: {
+              code: 503,
+              status: "UNAVAILABLE",
+              message: "temporarily unavailable",
+            },
+          },
+        });
+      }
+      return geminiResponse();
+    };
+
+    try {
+      const result = await invoke();
+      assert.equal(result.statusCode, 200);
+      assert.equal(geminiCalls, 3);
+      assert.deepEqual(
+        observedDelays.filter((delay) => delay === 250 || delay === 500),
+        [250, 500],
+      );
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+  }));
+
 test("bounds 503 UNAVAILABLE retries and does not retry other provider or network failures", async () =>
   withEnvironment(async () => {
     const cases = [
@@ -405,10 +445,27 @@ test("bounds 503 UNAVAILABLE retries and does not retry other provider or networ
             },
           },
         }),
-        expectedGeminiCalls: 2,
+        expectedGeminiCalls: 3,
         expectedStatus: 503,
         expectedCategory: "provider_error",
         expectedProviderStatus: "UNAVAILABLE",
+      },
+      {
+        name: "non-retryable 4xx",
+        fetchGemini: () => geminiResponse({
+          status: 400,
+          body: {
+            error: {
+              code: 400,
+              status: "INVALID_ARGUMENT",
+              message: `invalid request ${secret} ${apiKey}`,
+            },
+          },
+        }),
+        expectedGeminiCalls: 1,
+        expectedStatus: 400,
+        expectedCategory: "invalid_request",
+        expectedProviderStatus: "INVALID_ARGUMENT",
       },
       {
         name: "non-retryable provider status",
@@ -456,7 +513,10 @@ test("bounds 503 UNAVAILABLE retries and does not retry other provider or networ
         fixture.name,
       );
       assert.equal(geminiCalls, fixture.expectedGeminiCalls, fixture.name);
-      assert.equal(result.payload.provider_code, fixture.expectedStatus === 503 ? 503 : null);
+      assert.equal(
+        result.payload.provider_code,
+        fixture.expectedProviderStatus === null ? null : fixture.expectedStatus,
+      );
       assert.equal(result.body.includes(secret), false);
       assert.equal(result.body.includes(apiKey), false);
       assert.equal(result.body.includes(imageUrl), false);
