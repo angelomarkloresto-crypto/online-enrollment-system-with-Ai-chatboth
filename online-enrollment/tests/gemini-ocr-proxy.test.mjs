@@ -312,6 +312,7 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
         message: "User location is not supported for the API use",
         category: "invalid_request",
         reason: "unsupported_location",
+        expectedGeminiCalls: 1,
       },
       {
         status: 403,
@@ -319,6 +320,7 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
         message: rawMessage,
         category: "authentication_error",
         reason: null,
+        expectedGeminiCalls: 1,
       },
       {
         status: 429,
@@ -326,6 +328,7 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
         message: rawMessage,
         category: "rate_limited",
         reason: null,
+        expectedGeminiCalls: 3,
       },
     ];
 
@@ -353,6 +356,7 @@ test("sanitizes Gemini unsupported-location, 403, and 429 provider failures", as
       assert.equal(result.payload.provider_code, providerCase.status);
       assert.equal(result.payload.provider_status, providerCase.providerStatus);
       assert.equal(result.payload.provider_reason, providerCase.reason);
+      assert.equal(fetchCalls - 1, providerCase.expectedGeminiCalls);
       assert.equal(result.body.includes(rawMessage), false);
       assert.equal(result.body.includes(apiKey), false);
       assert.equal(result.body.includes(secret), false);
@@ -364,12 +368,14 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
   withEnvironment(async () => {
     const originalSetTimeout = globalThis.setTimeout;
     const originalConsoleError = console.error;
+    const originalMathRandom = Math.random;
     const observedDelays = [];
     const diagnostics = [];
     globalThis.setTimeout = (callback, delay, ...args) => {
       observedDelays.push(delay);
       return originalSetTimeout(callback, delay, ...args);
     };
+    Math.random = () => 0.5;
     console.error = (entry) => diagnostics.push(JSON.parse(entry));
     let storageCalls = 0;
     let geminiCalls = 0;
@@ -389,6 +395,7 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
               code: 503,
               status: "UNAVAILABLE",
               message: rawProviderMessage,
+              details: [{ retryDelay: "0.4s" }],
             },
           },
         });
@@ -402,7 +409,7 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
       assert.equal(result.payload.candidates[0].finishReason, "STOP");
       assert.equal(storageCalls, 1);
       assert.equal(geminiCalls, 2);
-      assert.equal(observedDelays.filter((delay) => delay === 250).length, 1);
+      assert.equal(observedDelays.filter((delay) => delay === 400).length, 1);
       const attempts = diagnostics.filter(
         (entry) => entry.event === "gemini_ocr_attempt",
       );
@@ -414,10 +421,12 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
           entry.http_status,
           entry.provider_status,
           entry.will_retry,
+          entry.retry_count,
+          entry.final_attempt_status,
         ]),
         [
-          [1, 3, 503, "UNAVAILABLE", true],
-          [2, 3, 200, null, false],
+          [1, 3, 503, "UNAVAILABLE", true, 0, null],
+          [2, 3, 200, null, false, 1, 200],
         ],
       );
       assert.ok(attempts.every(
@@ -434,17 +443,20 @@ test("retries a Gemini 503 UNAVAILABLE and then returns the OCR result", async (
     } finally {
       globalThis.setTimeout = originalSetTimeout;
       console.error = originalConsoleError;
+      Math.random = originalMathRandom;
     }
   }));
 
 test("retries twice after consecutive Gemini 503 UNAVAILABLE responses", async () =>
   withEnvironment(async () => {
     const originalSetTimeout = globalThis.setTimeout;
+    const originalMathRandom = Math.random;
     const observedDelays = [];
     globalThis.setTimeout = (callback, delay, ...args) => {
       observedDelays.push(delay);
       return originalSetTimeout(callback, delay, ...args);
     };
+    Math.random = () => 0.5;
     let geminiCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url) === imageUrl) return storageResponse();
@@ -469,11 +481,12 @@ test("retries twice after consecutive Gemini 503 UNAVAILABLE responses", async (
       assert.equal(result.statusCode, 200);
       assert.equal(geminiCalls, 3);
       assert.deepEqual(
-        observedDelays.filter((delay) => delay === 250 || delay === 500),
-        [250, 500],
+        observedDelays.filter((delay) => delay === 375 || delay === 625),
+        [375, 625],
       );
     } finally {
       globalThis.setTimeout = originalSetTimeout;
+      Math.random = originalMathRandom;
     }
   }));
 
@@ -481,7 +494,9 @@ test("logs sanitized diagnostics for exhausted Gemini 503 UNAVAILABLE attempts",
   withEnvironment(async () => {
     const diagnostics = [];
     const originalConsoleError = console.error;
+    const originalMathRandom = Math.random;
     console.error = (entry) => diagnostics.push(JSON.parse(entry));
+    Math.random = () => 0.5;
     let geminiCalls = 0;
     globalThis.fetch = async (url) => {
       if (String(url) === imageUrl) return storageResponse();
@@ -517,11 +532,13 @@ test("logs sanitized diagnostics for exhausted Gemini 503 UNAVAILABLE attempts",
           entry.http_status,
           entry.provider_status,
           entry.will_retry,
+          entry.retry_count,
+          entry.final_attempt_status,
         ]),
         [
-          [1, 3, 503, "UNAVAILABLE", true],
-          [2, 3, 503, "UNAVAILABLE", true],
-          [3, 3, 503, "UNAVAILABLE", false],
+          [1, 3, 503, "UNAVAILABLE", true, 0, null],
+          [2, 3, 503, "UNAVAILABLE", true, 1, null],
+          [3, 3, 503, "UNAVAILABLE", false, 2, "UNAVAILABLE"],
         ],
       );
       assert.ok(attempts.every(
@@ -530,12 +547,15 @@ test("logs sanitized diagnostics for exhausted Gemini 503 UNAVAILABLE attempts",
       assert.deepEqual(finalFailure, [{
         event: "gemini_ocr_final_failure",
         category: "provider_error",
+        retry_count: 2,
+        final_attempt_status: "UNAVAILABLE",
       }]);
       assertDiagnosticsDoNotContainSensitiveData(diagnostics);
       assert.equal(result.body.includes(apiKey), false);
       assert.equal(result.body.includes(secret), false);
     } finally {
       console.error = originalConsoleError;
+      Math.random = originalMathRandom;
     }
   }));
 
@@ -635,6 +655,8 @@ test("bounds 503 UNAVAILABLE retries and does not retry other provider or networ
 test("keeps the overall request deadline active during retry backoff", async () =>
   withEnvironment(async () =>
     withMockTimers(async ({ timers, cleared }) => {
+      const originalMathRandom = Math.random;
+      Math.random = () => 0;
       let geminiCalls = 0;
       globalThis.fetch = async (url) => {
         if (String(url) === imageUrl) return storageResponse();
@@ -651,24 +673,28 @@ test("keeps the overall request deadline active during retry backoff", async () 
         });
       };
 
-      const requestPromise = invoke();
-      let retryTimer;
-      for (let poll = 0; poll < 100 && !retryTimer; poll++) {
-        await new Promise((resolve) => setImmediate(resolve));
-        retryTimer = [...timers.entries()]
-          .find(([, timer]) => timer.delay === 250);
-      }
-      assert.ok(retryTimer, "the transient 503 should schedule its bounded backoff");
-      const [requestTimerId, requestTimer] = [...timers.entries()]
-        .find(([, timer]) => timer.delay === 55_000);
-      requestTimer.callback();
-      const result = await requestPromise;
+      try {
+        const requestPromise = invoke();
+        let retryTimer;
+        for (let poll = 0; poll < 100 && !retryTimer; poll++) {
+          await new Promise((resolve) => setImmediate(resolve));
+          retryTimer = [...timers.entries()]
+            .find(([, timer]) => timer.delay === 250);
+        }
+        assert.ok(retryTimer, "the transient 503 should schedule its bounded backoff");
+        const [requestTimerId, requestTimer] = [...timers.entries()]
+          .find(([, timer]) => timer.delay === 55_000);
+        requestTimer.callback();
+        const result = await requestPromise;
 
-      assert.equal(result.statusCode, 504);
-      assert.equal(result.payload.error_category, "upstream_timeout");
-      assert.equal(geminiCalls, 1);
-      assert.equal(cleared.includes(retryTimer[0]), true);
-      assert.equal(cleared.includes(requestTimerId), true);
+        assert.equal(result.statusCode, 504);
+        assert.equal(result.payload.error_category, "upstream_timeout");
+        assert.equal(geminiCalls, 1);
+        assert.equal(cleared.includes(retryTimer[0]), true);
+        assert.equal(cleared.includes(requestTimerId), true);
+      } finally {
+        Math.random = originalMathRandom;
+      }
     }),
   ));
 

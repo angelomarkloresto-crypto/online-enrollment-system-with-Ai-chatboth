@@ -5,6 +5,7 @@ const GEMINI_API_BASE_URL =
 const REQUEST_TIMEOUT_MS = 55_000;
 const MAX_GEMINI_ATTEMPTS = 3;
 const GEMINI_RETRY_DELAY_MS = 250;
+const GEMINI_RETRY_JITTER_MS = 250;
 const MAX_REQUEST_BODY_BYTES = 8 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_GEMINI_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -108,6 +109,7 @@ function logGeminiAttempt({
   providerStatus,
   startedAt,
   willRetry,
+  finalAttemptStatus,
 }) {
   console.error(JSON.stringify({
     event: "gemini_ocr_attempt",
@@ -117,13 +119,17 @@ function logGeminiAttempt({
     provider_status: providerStatus,
     elapsed_ms: Math.max(0, Date.now() - startedAt),
     will_retry: willRetry,
+    retry_count: attempt - 1,
+    final_attempt_status: finalAttemptStatus,
   }));
 }
 
-function logFinalFailure(failure) {
+function logFinalFailure(failure, retryCount) {
   console.error(JSON.stringify({
     event: "gemini_ocr_final_failure",
     category: failure.category,
+    retry_count: retryCount,
+    final_attempt_status: failure.providerStatus ?? failure.category,
   }));
 }
 
@@ -457,6 +463,83 @@ function waitForRetry(delayMs, signal) {
   });
 }
 
+function parseRetryDelayMs(value) {
+  if (typeof value === "string") {
+    const seconds = /^([0-9]+(?:\.[0-9]+)?)s$/.exec(value.trim());
+    if (seconds) {
+      return Math.min(
+        REQUEST_TIMEOUT_MS,
+        Math.ceil(Number(seconds[1]) * 1_000),
+      );
+    }
+  }
+  if (value && typeof value === "object") {
+    const seconds = Number(value.seconds);
+    const nanos = Number(value.nanos);
+    if (Number.isFinite(seconds) && seconds >= 0
+      && Number.isFinite(nanos) && nanos >= 0) {
+      return Math.min(
+        REQUEST_TIMEOUT_MS,
+        Math.ceil(seconds * 1_000 + nanos / 1_000_000),
+      );
+    }
+  }
+  return null;
+}
+
+function getProviderRetryDelayMs(response, providerBody) {
+  const retryAfter = response.headers.get("retry-after");
+  if (retryAfter !== null) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(REQUEST_TIMEOUT_MS, Math.ceil(seconds * 1_000));
+    }
+    const retryDate = Date.parse(retryAfter);
+    if (Number.isFinite(retryDate)) {
+      return Math.min(
+        REQUEST_TIMEOUT_MS,
+        Math.max(0, retryDate - Date.now()),
+      );
+    }
+  }
+
+  const error = providerBody && typeof providerBody === "object"
+    ? providerBody.error
+    : null;
+  const details = Array.isArray(error?.details) ? error.details : [];
+  for (const detail of details) {
+    const retryDelay = parseRetryDelayMs(detail?.retryDelay);
+    if (retryDelay !== null) {
+      return retryDelay;
+    }
+  }
+  return parseRetryDelayMs(error?.retryDelay);
+}
+
+function getRetryDelayMs(attempt, response, providerBody) {
+  const exponentialDelay =
+    GEMINI_RETRY_DELAY_MS * (2 ** (attempt - 1));
+  const jitter = Math.floor(Math.random() * (GEMINI_RETRY_JITTER_MS + 1));
+  const providerDelay = getProviderRetryDelayMs(response, providerBody);
+  return Math.min(
+    REQUEST_TIMEOUT_MS,
+    Math.max(exponentialDelay + jitter, providerDelay ?? 0),
+  );
+}
+
+function isRetryableProviderFailure(response, providerFailure) {
+  return (
+    response.status === 503
+    && providerFailure.providerStatus === "UNAVAILABLE"
+  ) || (
+    response.status === 429
+    && providerFailure.providerStatus === "RESOURCE_EXHAUSTED"
+  ) || (
+    (response.status === 408 || response.status === 504)
+    && providerFailure.providerStatus === "DEADLINE_EXCEEDED"
+  );
+}
+
 function extractCandidates(providerBody) {
   const candidate = providerBody?.candidates?.[0];
   if (!candidate
@@ -501,6 +584,7 @@ export default async function handler(request, response) {
   }
 
   let requestBody;
+  let geminiAttemptCount = 0;
   try {
     requestBody = readRequestBody(request);
   } catch (error) {
@@ -622,6 +706,7 @@ export default async function handler(request, response) {
     };
 
     for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt++) {
+      geminiAttemptCount = attempt;
       const attemptStartedAt = Date.now();
       let geminiResponse;
       try {
@@ -633,6 +718,7 @@ export default async function handler(request, response) {
           providerStatus: null,
           startedAt: attemptStartedAt,
           willRetry: false,
+          finalAttemptStatus: "network_error",
         });
         if (controller.signal.aborted) {
           throw new ProxyFailure(
@@ -659,6 +745,7 @@ export default async function handler(request, response) {
             providerStatus: null,
             startedAt: attemptStartedAt,
             willRetry: false,
+            finalAttemptStatus: "invalid_provider_response",
           });
           throw error;
         }
@@ -668,6 +755,7 @@ export default async function handler(request, response) {
           providerStatus: null,
           startedAt: attemptStartedAt,
           willRetry: false,
+          finalAttemptStatus: geminiResponse.status,
         });
         sendSuccess(response, candidates);
         return;
@@ -684,6 +772,7 @@ export default async function handler(request, response) {
             providerStatus: null,
             startedAt: attemptStartedAt,
             willRetry: false,
+            finalAttemptStatus: "upstream_timeout",
           });
           throw new ProxyFailure(
             504,
@@ -697,8 +786,10 @@ export default async function handler(request, response) {
       }
 
       const providerFailure = getProviderDiagnostics(geminiResponse, providerErrorBody);
-      const willRetry = geminiResponse.status === 503
-        && providerFailure.providerStatus === "UNAVAILABLE"
+      const willRetry = isRetryableProviderFailure(
+        geminiResponse,
+        providerFailure,
+      )
         && attempt < MAX_GEMINI_ATTEMPTS;
       logGeminiAttempt({
         attempt,
@@ -706,10 +797,13 @@ export default async function handler(request, response) {
         providerStatus: providerFailure.providerStatus,
         startedAt: attemptStartedAt,
         willRetry,
+        finalAttemptStatus: willRetry
+          ? null
+          : providerFailure.providerStatus ?? geminiResponse.status,
       });
       if (willRetry) {
         await waitForRetry(
-          GEMINI_RETRY_DELAY_MS * (2 ** (attempt - 1)),
+          getRetryDelayMs(attempt, geminiResponse, providerErrorBody),
           controller.signal,
         );
         continue;
@@ -732,7 +826,7 @@ export default async function handler(request, response) {
     } else {
       failure = new ProxyFailure(502, "network_error");
     }
-    logFinalFailure(failure);
+    logFinalFailure(failure, Math.max(0, geminiAttemptCount - 1));
     send(response, failure);
   } finally {
     clearTimeout(timeout);
